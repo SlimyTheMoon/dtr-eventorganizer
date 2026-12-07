@@ -4,3 +4,5 @@ __pycache__/
 *.pyc
 .pytest_cache/
 graphify-out/
+frontend/node_modules/
+app/web/static/

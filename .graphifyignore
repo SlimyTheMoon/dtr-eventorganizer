@@ -3,3 +3,6 @@ graphify-out/
 __pycache__/
 .pytest_cache/
 _to_delete/
+frontend/node_modules/
+app/web/static/
+frontend/package-lock.json

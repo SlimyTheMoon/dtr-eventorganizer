@@ -1,34 +1,18 @@
-"""Shared web plumbing: templates, login/permission checks, CSRF, small form helpers.
+"""Shared web plumbing for the JSON API: login/permission checks, CSRF, parsing, serialisation helpers.
 
-Every page module in app/web/routes imports from here; nothing here imports a page.
+Every module in app/web/routes imports from here; nothing here imports a route.
 """
 import secrets
 import time
 from datetime import datetime, timezone
-from pathlib import Path
 
 from fastapi import Request
-from fastapi.responses import HTMLResponse, RedirectResponse
-from fastapi.templating import Jinja2Templates
 
 from .. import config, discord_api
 from ..db import SessionLocal, local_month
-from ..models import as_utc, utcnow
-from ..payout import fmt_cr, fmt_k
+from ..models import Attachment, as_utc, utcnow
 from ..permissions import perms_for
-from ..services import FLAG_TEXT, UserError
-
-templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
-
-
-def _local(dt: datetime | None, fmt: str = "%Y-%m-%d %H:%M") -> str:
-    return as_utc(dt).astimezone(config.TIMEZONE).strftime(fmt) if dt else ""
-
-
-templates.env.filters["cr"] = fmt_cr
-templates.env.filters["k"] = fmt_k
-templates.env.filters["local"] = _local
-templates.env.globals["FLAG_TEXT"] = FLAG_TEXT
+from ..services import UserError
 
 
 class LoginRequired(Exception):
@@ -56,12 +40,12 @@ def need(request: Request, perm: str) -> dict:
     return u
 
 
-def start_session(request: Request, user_id: str, name: str, roles: list[str]) -> None:
+def start_session(request: Request, user_id: str, name: str, roles: list[str], avatar: str | None) -> None:
     with SessionLocal() as s:
         perms = perms_for(s, user_id, roles)
     request.session.clear()
-    request.session["user"] = {"id": user_id, "name": name, "roles": roles, "perms": sorted(perms),
-                               "exp": time.time() + config.SESSION_HOURS * 3600}
+    request.session["user"] = {"id": user_id, "name": name, "avatar": avatar, "roles": roles,
+                               "perms": sorted(perms), "exp": time.time() + config.SESSION_HOURS * 3600}
 
 
 def csrf_token(request: Request) -> str:
@@ -71,10 +55,12 @@ def csrf_token(request: Request) -> str:
     return tok
 
 
-async def need_fresh(request: Request, perm: str, csrf: str) -> dict:
-    """For every change: CSRF check + roles re-read from Discord, so removed roles lose access at once."""
-    if not csrf or not secrets.compare_digest(csrf, request.session.get("csrf", "")):
-        raise UserError("Form expired — reload the page and try again.")
+async def need_fresh(request: Request, perm: str) -> dict:
+    """For every change: CSRF header check + roles re-read from Discord,
+    so a role removed in Discord loses access immediately."""
+    sent = request.headers.get("x-csrf-token", "")
+    if not sent or not secrets.compare_digest(sent, request.session.get("csrf", "")):
+        raise UserError("Your session expired. Reload the page and try again.")
     u = current_user(request)
     roles = await discord_api.bot_member_roles(u["id"])
     if roles is None:
@@ -89,29 +75,13 @@ async def need_fresh(request: Request, perm: str, csrf: str) -> dict:
     return u
 
 
-# ---------- responses ----------
-
-def render(request: Request, name: str, **ctx) -> HTMLResponse:
-    u = current_user(request)
-    return templates.TemplateResponse(request, name, {
-        "user": u, "perms": set(u["perms"]), "csrf": csrf_token(request), **ctx})
-
-
-def back(next_url: str, default: str) -> RedirectResponse:
-    target = next_url if next_url.startswith("/") and not next_url.startswith("//") else default
-    return RedirectResponse(target, status_code=303)
-
-
-def redirect(url: str) -> RedirectResponse:
-    return RedirectResponse(url, status_code=303)
-
-
-# ---------- form/query parsing ----------
+# ---------- parsing ----------
 
 def parse_local(value: str) -> datetime:
+    """'2026-12-01T18:00' in APP_TIMEZONE → aware UTC datetime."""
     try:
         return datetime.fromisoformat(value).replace(tzinfo=config.TIMEZONE).astimezone(timezone.utc)
-    except ValueError:
+    except (TypeError, ValueError):
         raise UserError(f"Invalid date/time: {value!r}")
 
 
@@ -134,3 +104,23 @@ def months_back(month: str, n: int) -> list[str]:
         if m == 0:
             y, m = y - 1, 12
     return out[::-1]
+
+
+# ---------- serialisation ----------
+
+def iso(dt: datetime | None) -> str | None:
+    return as_utc(dt).isoformat() if dt else None
+
+
+def local_input(dt: datetime | None) -> str:
+    """Value for <input type=datetime-local>, in APP_TIMEZONE."""
+    return as_utc(dt).astimezone(config.TIMEZONE).strftime("%Y-%m-%dT%H:%M") if dt else ""
+
+
+def num(x) -> int:
+    """SUM() comes back as Decimal on Postgres and int on SQLite."""
+    return int(x or 0)
+
+
+def attachment_json(a: Attachment) -> dict:
+    return {"id": a.id, "kind": a.kind, "url": f"/media/{a.path}", "name": a.original_name}

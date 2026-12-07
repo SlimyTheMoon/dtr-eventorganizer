@@ -1,6 +1,6 @@
 """Role permissions and general settings (credit limit, /gc text, optional announcements)."""
-from fastapi import APIRouter, Form, Request
-from fastapi.responses import HTMLResponse
+from fastapi import APIRouter, Request
+from pydantic import BaseModel
 from sqlalchemy import select
 
 from ... import discord_api
@@ -8,60 +8,80 @@ from ...db import SessionLocal, get_setting, set_setting
 from ...models import RolePermission
 from ...permissions import PERMISSIONS
 from ...services import UserError
-from ..deps import need, need_fresh, redirect, render
+from ..deps import need, need_fresh
 
 router = APIRouter()
 
-SETTING_KEYS = ("credit_limit", "gc_comment", "announce_channel_id", "announce_events")
 
-
-@router.get("/settings", response_class=HTMLResponse)
-async def settings_page(request: Request):
-    need(request, "manage_roles")
-    roles, error = [], ""
+async def _state() -> dict:
+    roles, error = [], None
     try:
         roles = await discord_api.guild_roles()
     except Exception as exc:  # show the page anyway
-        error = f"Could not load roles from Discord: {exc}"
+        error = f"Couldn't load roles from Discord ({exc}). Check DISCORD_TOKEN and GUILD_ID."
     with SessionLocal() as s:
-        granted = {(r.role_id, r.permission) for r in s.scalars(select(RolePermission)).all()}
-        settings = {k: get_setting(s, k) for k in SETTING_KEYS}
+        granted: dict[str, list[str]] = {}
+        for r in s.scalars(select(RolePermission)).all():
+            granted.setdefault(r.role_id, []).append(r.permission)
+        general = {
+            "credit_limit": int(get_setting(s, "credit_limit") or 0),
+            "gc_comment": get_setting(s, "gc_comment"),
+            "announce_channel_id": get_setting(s, "announce_channel_id"),
+            "announce_events": get_setting(s, "announce_events") == "1",
+        }
     known = {r["id"] for r in roles}
-    orphan = sorted({rid for rid, _ in granted if rid not in known})
-    return render(request, "settings.html", roles=roles, granted=granted, PERMISSIONS=PERMISSIONS,
-                  settings=settings, error=error, orphan=orphan)
+    roles_out = [{"id": r["id"], "name": r["name"], "color": r.get("color", 0)} for r in roles]
+    roles_out += [{"id": rid, "name": f"Deleted role {rid}", "color": 0, "deleted": True}
+                  for rid in sorted(granted) if rid not in known]
+    return {"roles": roles_out, "granted": granted, "permissions": PERMISSIONS,
+            "general": general, "error": error}
 
 
-@router.post("/settings/roles")
-async def save_roles(request: Request):
-    form = await request.form()
-    await need_fresh(request, "manage_roles", str(form.get("csrf", "")))
-    role_ids = [r for r in form.getlist("role_ids") if str(r).isdigit()]
+@router.get("/api/settings")
+async def settings_page(request: Request):
+    need(request, "manage_roles")
+    return await _state()
+
+
+class RolesIn(BaseModel):
+    granted: dict[str, list[str]]
+
+
+@router.post("/api/settings/roles")
+async def save_roles(request: Request, body: RolesIn):
+    await need_fresh(request, "manage_roles")
     with SessionLocal() as s:
-        for rp in s.scalars(select(RolePermission).where(RolePermission.role_id.in_(role_ids))).all():
+        for rp in s.scalars(select(RolePermission)).all():
             s.delete(rp)
         s.flush()
-        for rid in role_ids:
-            for perm in PERMISSIONS:
-                if form.get(f"p_{rid}_{perm}"):
-                    s.add(RolePermission(role_id=rid, permission=perm))
+        for rid, perms in body.granted.items():
+            if not rid.isdigit():
+                continue
+            for p in set(perms) & set(PERMISSIONS):
+                s.add(RolePermission(role_id=rid, permission=p))
         s.commit()
-    return redirect("/settings")
+    return await _state()
 
 
-@router.post("/settings/general")
-async def save_general(request: Request, csrf: str = Form(""), credit_limit_v: str = Form("2000000000"),
-                       gc_comment: str = Form(""), announce_channel_id: str = Form(""),
-                       announce_events: str = Form("")):
-    await need_fresh(request, "manage_roles", csrf)
-    if not credit_limit_v.isdigit() or int(credit_limit_v) <= 0:
-        raise UserError("Credit limit must be a positive whole number.")
-    if announce_channel_id and not announce_channel_id.isdigit():
-        raise UserError("Channel ID must be a number (right-click the channel → Copy Channel ID).")
+class GeneralIn(BaseModel):
+    credit_limit: int
+    gc_comment: str = ""
+    announce_channel_id: str = ""
+    announce_events: bool = False
+
+
+@router.post("/api/settings/general")
+async def save_general(request: Request, body: GeneralIn):
+    await need_fresh(request, "manage_roles")
+    if body.credit_limit <= 0:
+        raise UserError("The credit limit has to be above 0.")
+    channel = body.announce_channel_id.strip()
+    if channel and not channel.isdigit():
+        raise UserError("The channel ID is a number. Right-click the channel → Copy Channel ID.")
     with SessionLocal() as s:
-        set_setting(s, "credit_limit", credit_limit_v)
-        set_setting(s, "gc_comment", gc_comment.strip())
-        set_setting(s, "announce_channel_id", announce_channel_id.strip())
-        set_setting(s, "announce_events", "1" if announce_events else "0")
+        set_setting(s, "credit_limit", str(body.credit_limit))
+        set_setting(s, "gc_comment", body.gc_comment.strip())
+        set_setting(s, "announce_channel_id", channel)
+        set_setting(s, "announce_events", "1" if body.announce_events else "0")
         s.commit()
-    return redirect("/settings")
+    return await _state()

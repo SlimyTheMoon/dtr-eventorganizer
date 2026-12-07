@@ -1,0 +1,38 @@
+@layer reset, theme, base, astryx-base, astryx-theme, components, utilities;
+
+@import "@astryxdesign/theme-neutral/fonts.css";
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/preflight.css" layer(base);
+@import "@astryxdesign/core/reset.css";
+@import "@astryxdesign/core/astryx.css";
+@import "@astryxdesign/theme-neutral/theme.css";
+@import "@astryxdesign/core/tailwind-theme.css";
+@import "tailwindcss/utilities.css" layer(utilities);
+
+@layer components {
+  /* Tabular figures for credits and counts. */
+  .num { font-variant-numeric: tabular-nums; font-weight: 600; }
+  .eyebrow { font-size: 12px; line-height: 1.5; font-weight: 500; color: var(--color-text-secondary); }
+  .thin-scroll { scrollbar-width: thin; }
+  /* Raw inputs that are still plain elements: same look as Astryx inputs. */
+  .field {
+    width: 100%; padding: 0 12px; min-height: 36px;
+    border: 1px solid var(--color-border-emphasized); border-radius: var(--radius-element);
+    background: var(--color-background-surface); color: var(--color-text-primary);
+    outline: none; transition: border-color 150ms ease;
+  }
+  textarea.field { padding-block: 8px; }
+  .field:focus-visible { border-color: var(--color-accent); }
+  .label { display: block; margin-bottom: 4px; font-size: 13px; color: var(--color-text-secondary); }
+  .press { transition: transform 160ms var(--ease-out, ease-out); }
+  .press:active { transform: scale(0.97); }
+}
+
+/* cmdk, themed with Astryx tokens. Opened from the keyboard often, so no open/close animation. */
+[cmdk-overlay] { position: fixed; inset: 0; background: var(--color-overlay, #0008); z-index: 50; }
+[cmdk-dialog] { position: fixed; top: 14vh; left: 50%; transform: translateX(-50%); width: min(620px, calc(100vw - 24px)); z-index: 51; }
+[cmdk-item] { border-radius: var(--radius-inner); }
+[cmdk-item][data-selected="true"] { background: var(--color-tint-hover, var(--color-background-surface)); color: var(--color-text-primary); }
+[cmdk-group-heading] { padding: 12px 16px 4px; font-size: 12px; font-weight: 500; color: var(--color-text-secondary); }
+
+@media (prefers-reduced-motion: reduce) { .press:active { transform: none; } }

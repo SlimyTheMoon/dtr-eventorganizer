@@ -1,66 +1,96 @@
-"""Bounty list and the approval queue (approve / reject / reopen, override with reason)."""
-from fastapi import APIRouter, Form, Request
-from fastapi.responses import HTMLResponse
-from sqlalchemy import select
+"""Bounty list and the approval queue (approve / reject / reopen, override with a reason)."""
+from typing import Literal
 
+from fastapi import APIRouter, Request
+from pydantic import BaseModel
+from sqlalchemy import select
+from sqlalchemy.orm import selectinload
+
+from ...claims import bounty_formula
 from ...db import SessionLocal
 from ...models import Bounty, Kill, utcnow
-from ...services import UserError
-from ..deps import back, current_user, month_param, need_fresh, render
+from ...services import FLAG_TEXT, UserError
+from ..deps import attachment_json, current_user, iso, month_param, need_fresh
 
 router = APIRouter()
 
 
-@router.get("/bounties", response_class=HTMLResponse)
-def bounties(request: Request, month: str | None = None, status: str = "", kill: str = ""):
+def bounty_json(b: Bounty) -> dict:
+    k = b.kill
+    return {
+        "id": b.id, "status": b.status, "month": b.month, "created_at": iso(b.created_at),
+        "kill": {"code": k.code, "victim": k.victim, "faction": k.faction.short,
+                 "faction_label": k.faction.label, "class": k.ship_class.short,
+                 "shares_used": k.share_used(), "pilots": len([x for x in k.bounties if x.status != "rejected"])},
+        "user_name": b.user_name, "ship_name": b.ship_name, "payee": b.payee,
+        "affiliation": b.affiliation.short, "damage_pct": b.damage_pct,
+        "values": {"enemy": b.enemy_value, "class": b.class_value, "affiliation": b.aff_value,
+                   "mult": b.mult},
+        "event": {"name": b.event.name, "mode": b.event_mode, "value": b.event_value} if b.event else None,
+        "formula": bounty_formula(b), "payout": b.payout, "final_payout": b.final_payout,
+        "proof_text": b.proof_text,
+        "flags": [{"key": f, "text": FLAG_TEXT.get(f, f)} for f in b.flag_list()],
+        "attachments": [attachment_json(a) for a in b.attachments],
+        "reviewed_by": b.reviewed_by, "reviewed_at": iso(b.reviewed_at), "review_note": b.review_note,
+    }
+
+
+def _load():
+    return (select(Bounty).join(Kill)
+            .options(selectinload(Bounty.kill).selectinload(Kill.bounties),
+                     selectinload(Bounty.kill).selectinload(Kill.faction),
+                     selectinload(Bounty.kill).selectinload(Kill.ship_class),
+                     selectinload(Bounty.affiliation), selectinload(Bounty.attachments),
+                     selectinload(Bounty.event)))
+
+
+@router.get("/api/bounties")
+def bounties(request: Request, month: str | None = None, status: str = "", kill: str = "", pilot: str = ""):
     current_user(request)
+    q = _load().order_by(Bounty.created_at.desc())
+    if kill:
+        q = q.where(Kill.code == kill.strip().upper())
+        month = None
+    elif pilot:
+        q = q.where(Bounty.user_name == pilot).limit(1000)
+        month = None
+    else:
+        month = month_param(month)
+        q = q.where(Bounty.month == month)
     with SessionLocal() as s:
-        q = select(Bounty).join(Kill).order_by(Bounty.created_at.desc())
-        if kill:
-            q = q.where(Kill.code == kill.upper())
-        else:
-            month = month_param(month)
-            q = q.where(Bounty.month == month)
-        if status in ("pending", "approved", "rejected"):
-            q = q.where(Bounty.status == status)
-        rows = s.scalars(q.limit(500)).all()
-        for b in rows:  # load relationships while the session is open
-            _ = (b.kill.faction, b.kill.ship_class, b.affiliation, b.attachments, b.event, b.kill.bounties)
-    return render(request, "bounties.html", rows=rows, month=month, status=status, kill=kill)
+        rows = s.scalars(q).all()
+        counts = {st: sum(1 for b in rows if b.status == st) for st in ("pending", "approved", "rejected")}
+        if status in counts:
+            rows = [b for b in rows if b.status == status]
+        return {"month": month, "kill": kill or None, "pilot": pilot or None, "counts": counts,
+                "rows": [bounty_json(b) for b in rows]}
 
 
-def _parse_override(override: str, note: str) -> int | None:
-    if not override.strip():
-        return None
-    if not note.strip():
-        raise UserError("An override needs a reason in the note.")
-    try:
-        amount = int(override.replace(",", "").replace(".", "").strip())
-    except ValueError:
-        raise UserError("Override must be a whole number of credits.")
-    if amount < 0:
-        raise UserError("Override cannot be negative.")
-    return amount
+class Review(BaseModel):
+    action: Literal["approve", "reject", "reopen"]
+    override: int | None = None
+    note: str = ""
 
 
-@router.post("/bounties/{bounty_id}/review")
-async def review(request: Request, bounty_id: int, csrf: str = Form(""), action: str = Form(...),
-                 override: str = Form(""), note: str = Form(""), next: str = Form("")):
-    u = await need_fresh(request, "approve_bounties", csrf)
+@router.post("/api/bounties/{bounty_id}/review")
+async def review(request: Request, bounty_id: int, body: Review):
+    u = await need_fresh(request, "approve_bounties")
     with SessionLocal() as s:
-        b = s.get(Bounty, bounty_id)
+        b = s.scalar(_load().where(Bounty.id == bounty_id))
         if b is None:
-            raise UserError("Bounty not found.")
-        if action == "approve":
-            amount = _parse_override(override, note)
-            b.status, b.final_payout = "approved", b.payout if amount is None else amount
-        elif action == "reject":
+            raise UserError("That bounty no longer exists.")
+        if body.action == "approve":
+            if body.override is not None:
+                if body.override < 0:
+                    raise UserError("An override can't be negative.")
+                if not body.note.strip():
+                    raise UserError("Add a reason when you override the amount.")
+            b.status = "approved"
+            b.final_payout = b.payout if body.override is None else body.override
+        elif body.action == "reject":
             b.status = "rejected"
-        elif action == "reopen":
-            b.status, b.final_payout = "pending", b.payout
         else:
-            raise UserError("Unknown action.")
-        b.reviewed_by, b.reviewed_at, b.review_note = u["name"], utcnow(), note.strip()
-        month = b.month
+            b.status, b.final_payout = "pending", b.payout
+        b.reviewed_by, b.reviewed_at, b.review_note = u["name"], utcnow(), body.note.strip()
         s.commit()
-    return back(next, f"/bounties?month={month}")
+        return bounty_json(b)
