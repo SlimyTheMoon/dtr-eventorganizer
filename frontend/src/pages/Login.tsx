@@ -1,6 +1,7 @@
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Heading } from "@astryxdesign/core/Heading";
+import { LinkProvider } from "@astryxdesign/core/Link";
 import { Brand } from "../components/Shell";
 import { Panel } from "../components/ui";
 
@@ -26,7 +27,8 @@ export default function Login() {
             Log in with the Discord account you use on the DTR server. Only your name and your server roles are read.
           </p>
           {reason && MESSAGES[reason] && <div className="mt-5"><Banner status="error" title={MESSAGES[reason]} collapsible={false} /></div>}
-          <div className="mt-7"><Button label="Log in with Discord" variant="primary" size="lg" width="100%" icon={DISCORD} href="/auth/login" /></div>
+          {/* Login renders outside the router, so its link must be a plain anchor. */}
+          <div className="mt-7"><LinkProvider component="a"><Button label="Log in with Discord" variant="primary" size="lg" width="100%" icon={DISCORD} href="/auth/login" /></LinkProvider></div>
         </Panel>
       </div>
     </div>
